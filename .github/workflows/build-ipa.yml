@@ -1,0 +1,92 @@
+name: Build LiveContainer (Grid + Widget)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build unsigned LiveContainer IPA
+    runs-on: macos-15
+    env:
+      SCHEME: LiveContainer
+      ARCHIVE_PATH: archive
+      UPSTREAM_COMMIT: 5e25b29094b47cce3112de078d5cf63ac363bb8d
+    steps:
+      - name: Select conservative Xcode
+        run: |
+          ls -d /Applications/Xcode*.app 2>/dev/null || true
+          PICK=""
+          for v in 16.4 16.3 16.2 16.1 16.0; do
+            [ -d "/Applications/Xcode_$v.app" ] && { PICK="/Applications/Xcode_$v.app"; break; }
+          done
+          [ -z "$PICK" ] && PICK="$(ls -d /Applications/Xcode*.app 2>/dev/null | grep -v 'Xcode_26' | head -1)"
+          [ -z "$PICK" ] && PICK="$(ls -d /Applications/Xcode*.app | head -1)"
+          sudo xcode-select -s "$PICK/Contents/Developer"
+          xcodebuild -version
+
+      - name: Checkout upstream LiveContainer
+        uses: actions/checkout@v4
+        with:
+          repository: LiveContainer/LiveContainer
+          ref: ${{ env.UPSTREAM_COMMIT }}
+          submodules: recursive
+          path: src
+
+      - name: Apply integration patch
+        working-directory: src
+        run: |
+          git apply --verbose ../integration.patch
+          git status --short
+
+      - name: Archive LiveContainer (unsigned)
+        working-directory: src
+        run: |
+          xcodebuild archive \
+            -archivePath "$ARCHIVE_PATH" \
+            -scheme "$SCHEME" \
+            -project LiveContainer.xcodeproj \
+            -sdk iphoneos -arch arm64 \
+            -configuration Release \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES=YES \
+            | tee xcodebuild.log && exit ${PIPESTATUS[0]}
+
+      - name: Verify bundle
+        working-directory: src
+        run: |
+          APP="$ARCHIVE_PATH.xcarchive/Products/Applications/LiveContainer.app"
+          echo "=== app contents ==="
+          find "$APP" -maxdepth 2 -type f | head -60
+          echo "=== Info.plist key fields ==="
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist"
+          /usr/libexec/PlistBuddy -c 'Print :MinimumOSVersion' "$APP/Info.plist"
+          echo "=== frameworks ==="
+          find "$APP/Frameworks" -maxdepth 1 -type d 2>/dev/null || echo "(no frameworks)"
+          echo "=== executable ==="
+          stat -f "%Sp %z %N" "$APP/LiveContainer"
+
+      - name: Package IPA
+        working-directory: src
+        run: |
+          APP="$ARCHIVE_PATH.xcarchive/Products/Applications/LiveContainer.app"
+          chmod +x "$APP/LiveContainer"
+          mkdir -p Payload
+          cp -R "$APP" Payload/
+          zip -qry LiveContainer-unsigned.ipa Payload -x "._*" -x ".DS_Store" -x "__MACOSX"
+          ls -lh LiveContainer-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiveContainer-unsigned
+          path: src/LiveContainer-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: src/xcodebuild.log
+          if-no-files-found: ignore

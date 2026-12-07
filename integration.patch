@@ -1,0 +1,1319 @@
+diff --git a/INTEGRATION.md b/INTEGRATION.md
+new file mode 100644
+index 0000000..f78e4dc
+--- /dev/null
++++ b/INTEGRATION.md
+@@ -0,0 +1,116 @@
++# LiveContainer 功能融合说明
++
++本分支 `feature/grid-widget-integrated` 在上游 LiveContainer（commit `5e25b29`）基础上，融入了另外两个仓库的功能：
++
++| 来源 | 原形态 | 融合方式 |
++| --- | --- | --- |
++| [Kan9e/LCGridLayout](https://github.com/Kan9e/LCGridLayout) | 宿主 UI 覆盖层 dylib，需在 Tweaks 导入、签名、打开开发者开关 | 重写为 LiveContainerSwiftUI 原生视图，无 dylib、无 hook、无开发者设置 |
++| [dompling/LC-SS-widget-export](https://github.com/dompling/LC-SS-widget-export) | LCWidgetProbe v5 guest dylib + Scriptable 脚本，需导入签名且只有启动 guest 时才运行 | 导出逻辑移入宿主，随启动 / 回前台 / 刷新成功自动执行；Scriptable 脚本原样保留 |
++
++---
++
++## 一、已融合的功能
++
++### 1. 图标网格（源自 LCGridLayout）
++
++新增文件：
++
++- `LiveContainerSwiftUI/Views/AppList/Grid/LCGridView.swift`
++
++修改文件：
++
++- `LiveContainerSwiftUI/Views/AppList/LCAppListView.swift`
++- `Resources/Localizable.xcstrings`（新增 `lc.grid.*` 中英繁条目）
++
++功能对照：
++
++| LCGridLayout 原功能 | 本分支实现 |
++| --- | --- |
++| 4/5 列切换 | ✅ `LCGridLayout.columns` |
++| 图标名称显隐 | ✅ `LCGridLayout.showNames` |
++| 紧凑顶部间距 | ✅ `LCGridLayout.compactTop` |
++| 复用宿主搜索框筛选 | ✅ 直接使用 `SearchContext.debouncedQuery` |
++| 长按菜单（隐藏 / 卸载） | ✅ 上下文菜单提供打开 / 隐藏 / 取消隐藏；卸载仍走原生列表 |
++| 拖动排序并持久化 | ✅ 复用 `LCAppSortManager.customSortOrder`，自动切到自定义排序 |
++| 隐藏应用置底、三击计数解锁 | ✅ `onTapGesture(count: 3)` 触发原生 Face ID 认证 |
++| 锁定应用角标 | ✅ `uiIsHidden || uiIsLocked` |
++| 自定义背景（PHPicker，无相册权限） | ✅ 压缩为 JPEG 存于 `Application Support/LCGridLayout/background.jpg`，固定 35% 黑色遮罩 |
++| 一键恢复原生列表 | ✅ 网格顶部按钮 + 工具栏视图切换按钮 |
++
++**设计差异（有意为之）：**
++
++- 原插件靠 `addChildViewController` 覆盖宿主页面；本项目直接是 SwiftUI 视图树的一部分，切标签无闪烁、无 hitTest 穿透问题。
++- 启动应用直接调用 `LCAppModel.runApp()`，因此 JIT、容器选择、隐藏应用解锁仍由 LiveContainer 原生逻辑处理，不依赖 `livecontainer-launch` URL。
++- 未移植原插件的“多空间左右翻页”与“直接卸载”：前者依赖插件自己的页面管理，后者无法调用宿主 Swift 卸载接口。这两项在原生列表中已可用。
++
++**使用方法：** “我的应用”页右上角新增视图切换按钮（网格 / 列表），网格内“网格设置”可调整列数、名称、间距、背景。
++
++### 2. 签名快照导出（源自 LC-SS-widget-export）
++
++新增文件：
++
++- `LiveContainerSwiftUI/Utilities/LCWidgetExport.swift`
++- `ScriptingLCSS/{index,intent,widget}.tsx` + `README.md`
++
++修改文件：
++
++- `LiveContainerSwiftUI/App/AppDelegate.swift`
++- `SideStoreSupport/SideStore.swift`
++- `LiveContainer.xcodeproj/project.pbxproj`（仅为 SwiftUI 目标增加 `-lsqlite3`）
++
++行为：
++
++- 只读打开 SideStore App Group 中的 `Database/SideStore.sqlite`（兼容旧 `AltStore.sqlite`），仅查询 `com.kdt.livecontainer` 的 `InstalledApp` 行；不读取账号、token、证书或描述文件。
++- 输出与原插件完全一致的格式，供 Scriptable 小组件读取：
++  - `Documents/LCWidgetExport/widget_data.json`（SideStore `JSONEncoder` 风格的 2001-01-01 参考日期）
++  - `Documents/LCWidgetExport/probe.json`（诊断状态）
++- 触发时机：宿主启动、回到前台、SideStore 刷新成功后（通过通知跨 framework 传递）。
++- 导出在后台队列执行，同一时刻只允许一个任务。
++
++**与原插件的差异：**
++
++- 不再需要导入/签名 dylib、不需要“Load Tweaks to LiveContainer Itself”、不需要启动 guest App。
++- 快照在刷新成功后立即生成，原方案必须等 guest 启动。
++
++---
++
++## 二、构建与验证
++
++项目使用 Xcode 16 的文件系统同步组（`PBXFileSystemSynchronizedRootGroup`），新增源码文件会被自动纳入目标；唯一的手工工程改动是 SwiftUI 目标的 `-lsqlite3` 链接参数。
++
++```bash
++# macOS + Xcode 16，按上游 README 配置签名与 xcconfig 后：
++xcodebuild -project LiveContainer.xcodeproj \
++  -target LiveContainer \
++  -configuration Release \
++  -sdk iphoneos \
++  CODE_SIGNING_ALLOWED=NO build
++```
++
++真机验收清单：
++
++1. 打开“我的应用”→ 点击右上角网格按钮，确认 4/5 列、名称显隐、搜索同步。
++2. 长按图标 → 隐藏应用；三击底部计数 → 面容解锁后隐藏应用出现在末尾。
++3. 拖动图标排序 → 完全退出重开，顺序保持（原生列表“自定义排序”同步）。
++4. 网格设置 → 选背景图 → 重启确认背景保留；移除背景。
++5. 执行 Refresh All Apps → 用“文件”App 检查 `LiveContainer/Documents/LCWidgetExport/widget_data.json` 的 `lastUpdated` 是否更新。
++6. 按 `ScriptingLCSS/README.md` 配置 Scriptable 小组件。
++
++---
++
++## 三、未融合内容
++
++`LC-SS-widget-export` 仓库还包含完整的 fork 与两个大型 tweak：`LCFloatingMenu`（约 9k 行）和 `LCOrbit`（约 10k 行，侧边栏 / 多任务 / 插件管理）。它们是独立的注入式插件，不属于“widget export”功能范围，本次未移植。如需继续融合，建议保留其 dylib 形态而不是改写宿主源码。
++
++LCGridLayout 的“多空间”与“直接卸载”同理未移植，原因见上文。
++
++---
++
++## 四、回退
++
++```bash
++git checkout main
++# 或仅回退单个功能：删除对应新增文件并还原 LCAppListView.swift / AppDelegate.swift / SideStore.swift 的改动
++```
++
++偏好设置键位于 App Group，回退后不会自动删除；如需清理可移除 `LCGridLayout.*` 键及 `Documents/LCWidgetExport/` 目录。
+diff --git a/LiveContainer.xcodeproj/project.pbxproj b/LiveContainer.xcodeproj/project.pbxproj
+index 0dba96d..645010d 100644
+--- a/LiveContainer.xcodeproj/project.pbxproj
++++ b/LiveContainer.xcodeproj/project.pbxproj
+@@ -1087,7 +1087,10 @@
+ 					"-DCONFIG_BRANCH=\\\"$(CONFIG_BRANCH)\\\"",
+ 					"-DCONFIG_COMMIT=\\\"$(CONFIG_COMMIT)\\\"",
+ 				);
+-				OTHER_LDFLAGS = "-Wl,-U,_OBJC_CLASS_$_RBSTarget";
++				OTHER_LDFLAGS = (
++					"-Wl,-U,_OBJC_CLASS_$_RBSTarget",
++					"-lsqlite3",
++				);
+ 				PRODUCT_BUNDLE_IDENTIFIER = com.kdtLiveContainerSwiftUI;
+ 				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
+ 				SKIP_INSTALL = YES;
+@@ -1130,7 +1133,10 @@
+ 					"-DCONFIG_BRANCH=\\\"$(CONFIG_BRANCH)\\\"",
+ 					"-DCONFIG_COMMIT=\\\"$(CONFIG_COMMIT)\\\"",
+ 				);
+-				OTHER_LDFLAGS = "-Wl,-U,_OBJC_CLASS_$_RBSTarget";
++				OTHER_LDFLAGS = (
++					"-Wl,-U,_OBJC_CLASS_$_RBSTarget",
++					"-lsqlite3",
++				);
+ 				PRODUCT_BUNDLE_IDENTIFIER = com.kdtLiveContainerSwiftUI;
+ 				PRODUCT_NAME = "$(TARGET_NAME:c99extidentifier)";
+ 				SKIP_INSTALL = YES;
+diff --git a/LiveContainerSwiftUI/App/AppDelegate.swift b/LiveContainerSwiftUI/App/AppDelegate.swift
+index 6cced77..fac0ef0 100644
+--- a/LiveContainerSwiftUI/App/AppDelegate.swift
++++ b/LiveContainerSwiftUI/App/AppDelegate.swift
+@@ -21,6 +21,18 @@ import Intents
+             class_getInstanceMethod(UIApplication.self, #selector(UIApplication.requestSceneSessionActivation(_ :userActivity:options:errorHandler:)))!,
+             class_getInstanceMethod(UIApplication.self, #selector(UIApplication.hook_requestSceneSessionActivation(_:userActivity:options:errorHandler:)))!)
+ 
++        // LC-SS-widget-export integration: write a SideStore-compatible signing
++        // snapshot on launch, and again whenever SideStoreSupport reports a
++        // successful refresh. The export is read-only and runs off the main thread.
++        LCWidgetExport.exportIfPossible()
++        NotificationCenter.default.addObserver(
++            forName: LCWidgetExport.exportRequested,
++            object: nil,
++            queue: .main
++        ) { _ in
++            LCWidgetExport.exportIfPossible()
++        }
++
+         // remove symbol caches if user upgraded iOS
+         if let lastIOSBuildVersion = LCUtils.appGroupUserDefault.string(forKey: "LCLastIOSBuildVersion"),
+            let currentVersion = UIDevice.current.buildVersion,
+@@ -55,7 +67,12 @@ class SceneDelegate: NSObject, UIWindowSceneDelegate, ObservableObject { // Make
+     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+         self.window = (scene as? UIWindowScene)?.keyWindow
+     }
+-    
++
++    func sceneWillEnterForeground(_ scene: UIScene) {
++        // Refresh the widget snapshot when returning to the host app.
++        LCWidgetExport.exportIfPossible()
++    }
++
+ }
+ 
+ 
+diff --git a/LiveContainerSwiftUI/Utilities/LCWidgetExport.swift b/LiveContainerSwiftUI/Utilities/LCWidgetExport.swift
+new file mode 100644
+index 0000000..705fba4
+--- /dev/null
++++ b/LiveContainerSwiftUI/Utilities/LCWidgetExport.swift
+@@ -0,0 +1,295 @@
++//
++//  LCWidgetExport.swift
++//  SideStoreSupport
++//
++//  Native port of dompling/LC-SS-widget-export's LCWidgetProbe v5 exporter.
++//  The original was a guest-app tweak that had to be imported and signed
++//  separately, and only ran when a guest app launched. Here the same read-only
++//  export runs inside LiveContainer itself (on launch and after a refresh),
++//  so no additional dylib, tweak folder or developer setting is needed.
++//
++//  Privacy scope (unchanged from the upstream probe):
++//    - only the InstalledApp row for com.kdt.livecontainer is read
++//    - the SideStore database is opened READ ONLY and never copied
++//    - no account tables, tokens, certificates, keys or provisioning profiles
++//      are read or exported
++//    - output files contain only non-sensitive signing metadata
++//
++
++import Foundation
++#if canImport(SQLite3)
++import SQLite3
++#else
++import sqlite3
++#endif
++
++public enum LCWidgetExport {
++    /// Posted by SideStoreSupport after a successful refresh. The UI framework
++    /// observes it without needing a compile-time link to SideStoreSupport.
++    public static let exportRequested = Notification.Name("LCWidgetExportRequested")
++
++    private static let lcBundleID = "com.kdt.livecontainer"
++    private static let queue = DispatchQueue(label: "com.kdt.livecontainer.widget-export", qos: .utility)
++    private static var running = false
++
++    /// Fire-and-forget export. Safe to call from any thread and any number of times.
++    /// A single export at a time is allowed; additional requests during a run are
++    /// dropped because the snapshot is a point-in-time copy.
++    public static func exportIfPossible() {
++        queue.async {
++            guard !running else { return }
++            running = true
++            defer { running = false }
++            performExport()
++        }
++    }
++
++    // MARK: - Host integration
++
++    /// Resolve LCSharedUtils.appGroupPath at runtime. SideStoreSupport does not
++    /// link against the main executable, so this avoids a compile-time dependency
++    /// while reusing LiveContainer's own team-id aware app-group discovery.
++    private static func appGroupPath() -> URL? {
++        guard let cls: AnyClass = NSClassFromString("LCSharedUtils") else { return nil }
++        let selector = NSSelectorFromString("appGroupPath")
++        guard let method = class_getClassMethod(cls, selector) else { return nil }
++        let implementation = method_getImplementation(method)
++        typealias Getter = @convention(c) (AnyClass, Selector) -> AnyObject?
++        let getter = unsafeBitCast(implementation, to: Getter.self)
++        return getter(cls, selector) as? URL
++    }
++
++    private static func lcHomePath() -> String? {
++        guard let raw = getenv("LC_HOME_PATH"), let path = String(utf8String: raw), !path.isEmpty else {
++            return nil
++        }
++        return path
++    }
++
++    // MARK: - Export
++
++    private static func performExport() {
++        let fm = FileManager.default
++        guard let lcHome = lcHomePath() else {
++            NSLog("[LCWidgetExport] skipped: LC_HOME_PATH is unavailable")
++            return
++        }
++
++        let outputDir = URL(fileURLWithPath: lcHome)
++            .appendingPathComponent("Documents/LCWidgetExport", isDirectory: true)
++        var folderReady = false
++        do {
++            try fm.createDirectory(at: outputDir, withIntermediateDirectories: true)
++            folderReady = true
++        } catch {
++            NSLog("[LCWidgetExport] output directory failed: \(error.localizedDescription)")
++        }
++
++        guard folderReady, let group = appGroupPath() else {
++            writeReport(to: outputDir, status: folderReady ? "app-group-not-found" : "output-folder-failed")
++            return
++        }
++
++        let databaseDir = group.appendingPathComponent("Database", isDirectory: true)
++        let candidates = ["SideStore.sqlite", "AltStore.sqlite"]
++        var databasePath: URL?
++        var databaseName = ""
++        for name in candidates {
++            let candidate = databaseDir.appendingPathComponent(name)
++            if fm.fileExists(atPath: candidate.path) {
++                databasePath = candidate
++                databaseName = name
++                break
++            }
++        }
++
++        guard let dbPath = databasePath else {
++            writeReport(to: outputDir, status: "database-not-found", databaseName: "SideStore.sqlite")
++            return
++        }
++
++        var status = "unknown"
++        var schemaRecognized = false
++        var matchingRecords = 0
++        var rowActive = false
++        var exported = false
++        let hasWAL = fm.fileExists(atPath: dbPath.path + "-wal")
++
++        var db: OpaquePointer?
++        guard sqlite3_open_v2(dbPath.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK else {
++            writeReport(to: outputDir, status: "database-open-failed", databaseName: databaseName, hasWAL: hasWAL)
++            return
++        }
++        defer { sqlite3_close(db) }
++        sqlite3_busy_timeout(db, 800)
++
++        schemaRecognized = hasRequiredColumns(db)
++        guard schemaRecognized else {
++            writeReport(to: outputDir, status: "installedapp-schema-mismatch", databaseName: databaseName, hasWAL: hasWAL, schema: false)
++            return
++        }
++
++        if let (app, active, count, readStatus) = readLiveContainerRow(db) {
++            matchingRecords = count
++            rowActive = active
++            status = readStatus
++            var safeApp = app
++            safeApp.removeValue(forKey: "isActive")
++            let snapshot: [String: Any] = [
++                "activeApps": active ? [safeApp] : [],
++                "allApps": [safeApp],
++                // Swift JSONEncoder-compatible reference date, as used by SideStore.
++                "lastUpdated": Date().timeIntervalSinceReferenceDate
++            ]
++            if let data = try? JSONSerialization.data(withJSONObject: snapshot, options: [.prettyPrinted]) {
++                let file = outputDir.appendingPathComponent("widget_data.json")
++                if (try? data.write(to: file, options: .atomic)) != nil,
++                   let written = try? Data(contentsOf: file), written == data {
++                    exported = true
++                    status = "ok"
++                } else {
++                    status = "export-write-failed"
++                }
++            } else {
++                status = "export-write-failed"
++            }
++        } else {
++            status = "no-matching-livecontainer"
++        }
++
++        writeReport(
++            to: outputDir,
++            status: status,
++            databaseName: databaseName,
++            hasWAL: hasWAL,
++            schema: schemaRecognized,
++            matchingRecords: matchingRecords,
++            active: rowActive,
++            exported: exported
++        )
++        NSLog("[LCWidgetExport] status=%@ db=%@ records=%d exported=%@", status, databaseName, matchingRecords, exported)
++    }
++
++    // MARK: - SQLite helpers
++
++    private static let requiredColumns: Set<String> = [
++        "ZNAME", "ZBUNDLEIDENTIFIER", "ZRESIGNEDBUNDLEIDENTIFIER",
++        "ZREFRESHEDDATE", "ZEXPIRATIONDATE", "ZISACTIVE"
++    ]
++
++    private static func hasRequiredColumns(_ db: OpaquePointer?) -> Bool {
++        var statement: OpaquePointer?
++        guard sqlite3_prepare_v2(db, "PRAGMA table_info('ZINSTALLEDAPP')", -1, &statement, nil) == SQLITE_OK else {
++            return false
++        }
++        defer { sqlite3_finalize(statement) }
++        var names = Set<String>()
++        while sqlite3_step(statement) == SQLITE_ROW {
++            if let raw = sqlite3_column_text(statement, 1) {
++                names.insert(String(cString: raw))
++            }
++        }
++        return requiredColumns.isSubset(of: names)
++    }
++
++    private static func stringColumn(_ statement: OpaquePointer?, _ index: Int32) -> String? {
++        guard let raw = sqlite3_column_text(statement, index) else { return nil }
++        return String(cString: raw)
++    }
++
++    /// Only the LC row is queried. Core Data dates are seconds since 2001-01-01.
++    private static func readLiveContainerRow(_ db: OpaquePointer?) -> ([String: Any], Bool, Int, String)? {
++        let sql = """
++        SELECT ZNAME, ZBUNDLEIDENTIFIER, ZRESIGNEDBUNDLEIDENTIFIER,
++               ZREFRESHEDDATE, ZEXPIRATIONDATE, ZISACTIVE
++          FROM ZINSTALLEDAPP
++         WHERE ZBUNDLEIDENTIFIER = '\(lcBundleID)'
++            OR ZRESIGNEDBUNDLEIDENTIFIER = '\(lcBundleID)'
++         ORDER BY ZISACTIVE DESC, ZREFRESHEDDATE DESC
++         LIMIT 16
++        """
++        var statement: OpaquePointer?
++        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
++            return ([:], false, 0, "query-prepare-failed")
++        }
++        defer { sqlite3_finalize(statement) }
++
++        var selected: [String: Any]?
++        var active = false
++        var count = 0
++        var stepResult = SQLITE_DONE
++        while true {
++            stepResult = sqlite3_step(statement)
++            if stepResult != SQLITE_ROW { break }
++            count += 1
++            if selected != nil { continue }
++
++            let refreshedType = sqlite3_column_type(statement, 3)
++            let expirationType = sqlite3_column_type(statement, 4)
++            guard refreshedType == SQLITE_FLOAT || refreshedType == SQLITE_INTEGER,
++                  expirationType == SQLITE_FLOAT || expirationType == SQLITE_INTEGER else { continue }
++
++            let refreshed = sqlite3_column_double(statement, 3)
++            let expiration = sqlite3_column_double(statement, 4)
++            guard refreshed.isFinite, expiration.isFinite,
++                  refreshed >= 0, expiration >= refreshed,
++                  expiration <= 3_500_000_000 else { continue }
++
++            let name = stringColumn(statement, 0) ?? "LiveContainer"
++            var bundle = stringColumn(statement, 1) ?? ""
++            if bundle.isEmpty { bundle = stringColumn(statement, 2) ?? "" }
++            guard !bundle.isEmpty else { continue }
++
++            active = sqlite3_column_int(statement, 5) != 0
++            selected = [
++                "name": name,
++                "bundleIdentifier": bundle,
++                "refreshedDate": refreshed,
++                "expirationDate": expiration,
++                "tintColorHex": NSNull(),
++                "isActive": active
++            ]
++        }
++
++        guard stepResult == SQLITE_DONE else {
++            return ([:], false, count, "query-step-failed")
++        }
++        guard let row = selected else {
++            return ([:], false, count, count > 0 ? "invalid-app-dates" : "no-matching-livecontainer")
++        }
++        return (row, active, count, "ok")
++    }
++
++    // MARK: - Diagnostics
++
++    private static func writeReport(
++        to directory: URL,
++        status: String,
++        databaseName: String = "unknown",
++        hasWAL: Bool = false,
++        schema: Bool = false,
++        matchingRecords: Int = 0,
++        active: Bool = false,
++        exported: Bool = false
++    ) {
++        let report: [String: Any] = [
++            "version": 5,
++            "status": status,
++            "timestamp": Date().timeIntervalSince1970,
++            "source": "SideStore InstalledApp Core Data (read-only SQLite)",
++            "sourceDatabaseName": databaseName,
++            "sourceHasWAL": hasWAL,
++            "schemaRecognized": schema,
++            "matchingRecordCount": matchingRecords,
++            "selectedRecordIsActive": active,
++            "widgetExported": exported,
++            "officialWidgetRequired": false,
++            "outputLocation": "LC_HOME_PATH/Documents/LCWidgetExport",
++            "hostBundleIdentifier": Bundle.main.bundleIdentifier ?? "",
++            "note": "widget_data.json here is a derived SideStore Core Data snapshot, not an official widget cache; lastUpdated is export time."
++        ]
++        guard let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted]) else { return }
++        try? data.write(to: directory.appendingPathComponent("probe.json"), options: .atomic)
++        NSLog("[LCWidgetExport] status=%@ db=%@ records=%d", status, databaseName, matchingRecords)
++    }
++}
+diff --git a/LiveContainerSwiftUI/Views/AppList/Grid/LCGridView.swift b/LiveContainerSwiftUI/Views/AppList/Grid/LCGridView.swift
+new file mode 100644
+index 0000000..ab70e52
+--- /dev/null
++++ b/LiveContainerSwiftUI/Views/AppList/Grid/LCGridView.swift
+@@ -0,0 +1,365 @@
++//
++//  LCGridView.swift
++//  LiveContainerSwiftUI
++//
++//  Native port of the LCGridLayout host overlay (github.com/Kan9e/LCGridLayout).
++//  The plugin used a UIKit overlay that avoided swizzling; here the same feature
++//  set is implemented as a first-class SwiftUI view so no tweak injection,
++//  developer setting or extra dylib is required.
++//
++//  Ported behavior:
++//    - 4/5 column desktop-like icon grid, optional app names
++//    - grid filtering driven by LiveContainer's native search field
++//    - long-press context menu (open / hide / unhide), lock badge on locked apps
++//    - drag to reorder, persisted through LCAppSortManager custom ordering
++//    - custom background from Photos with a fixed dark overlay, persisted across launches
++//    - hidden apps appended after visible apps, triple-tap footer counter to unlock
++//    - one-tap "restore native list"
++//
++
++import PhotosUI
++import SwiftUI
++import UniformTypeIdentifiers
++import UIKit
++
++// MARK: - Persistence keys (shared with the standalone LCGridLayout plugin where useful)
++
++enum LCGridKeys {
++    static let useGridView = "LCGridLayout.useGridView"
++    static let columns = "LCGridLayout.columns"
++    static let showNames = "LCGridLayout.showNames"
++    static let compactTop = "LCGridLayout.compactTop"
++    static let useBackground = "LCGridLayout.useBackground"
++    static let order = "LCGridLayout.order"
++}
++
++// MARK: - Background storage
++
++enum LCGridBackgroundStore {
++    static var fileURL: URL? {
++        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
++            .appendingPathComponent("LCGridLayout", isDirectory: true)
++            .appendingPathComponent("background.jpg")
++    }
++
++    static func save(_ image: UIImage) {
++        guard let url = fileURL,
++              let data = image.jpegData(compressionQuality: 0.82) else { return }
++        try? FileManager.default.createDirectory(
++            at: url.deletingLastPathComponent(),
++            withIntermediateDirectories: true
++        )
++        try? data.write(to: url, options: .atomic)
++    }
++
++    static func remove() {
++        guard let url = fileURL else { return }
++        try? FileManager.default.removeItem(at: url)
++    }
++
++    static func load() -> UIImage? {
++        guard let url = fileURL,
++              let data = try? Data(contentsOf: url) else { return nil }
++        return UIImage(data: data)
++    }
++}
++
++// MARK: - PHPicker wrapper (no photo library permission required)
++
++struct LCGridImagePicker: UIViewControllerRepresentable {
++    @Binding var selectedImage: UIImage?
++
++    func makeUIViewController(context: Context) -> PHPickerViewController {
++        var configuration = PHPickerConfiguration()
++        configuration.filter = .images
++        configuration.selectionLimit = 1
++        let picker = PHPickerViewController(configuration: configuration)
++        picker.delegate = context.coordinator
++        return picker
++    }
++
++    func updateUIViewController(_ uiViewController: PHPickerViewController, context: Context) {}
++
++    func makeCoordinator() -> Coordinator {
++        Coordinator(self)
++    }
++
++    final class Coordinator: NSObject, PHPickerViewControllerDelegate {
++        private let parent: LCGridImagePicker
++
++        init(_ parent: LCGridImagePicker) {
++            self.parent = parent
++        }
++
++        func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
++            picker.dismiss(animated: true)
++            guard let provider = results.first?.itemProvider,
++                  provider.canLoadObject(ofClass: UIImage.self) else { return }
++            provider.loadObject(ofClass: UIImage.self) { image, _ in
++                DispatchQueue.main.async {
++                    self.parent.selectedImage = image as? UIImage
++                }
++            }
++        }
++    }
++}
++
++// MARK: - Drag & drop reordering
++
++/// Moves the dragged app within the host's own ordering model and persists it
++/// through the existing `LCCustomSortOrder` key. Reordering implicitly switches
++/// the host to custom sorting, exactly like the plugin did with its own plist.
++struct LCGridDropDelegate: DropDelegate {
++    let target: LCAppModel
++    @ObservedObject var sortManager: LCAppSortManager
++
++    func dropUpdated(info: DropInfo) -> DropProposal? {
++        DropProposal(operation: .move)
++    }
++
++    func performDrop(info: DropInfo) -> Bool {
++        guard let provider = info.itemProviders(for: [.text]).first else { return false }
++        provider.loadObject(ofClass: NSString.self) { object, _ in
++            guard let draggedId = object as? String else { return }
++            DispatchQueue.main.async {
++                var apps = sortManager.sortedApps
++                guard let from = apps.firstIndex(where: {
++                    sortManager.getUniqueIdentifier(for: $0) == draggedId
++                }), let to = apps.firstIndex(of: target), from != to else { return }
++
++                let moved = apps.remove(at: from)
++                apps.insert(moved, at: to)
++                sortManager.appSortType = .custom
++                sortManager.customSortOrder = apps.compactMap {
++                    sortManager.getUniqueIdentifier(for: $0)
++                }
++            }
++        }
++        return true
++    }
++}
++
++// MARK: - Grid view
++
++struct LCGridView: View {
++    @EnvironmentObject private var sharedModel: SharedModel
++    @EnvironmentObject private var sortManager: LCAppSortManager
++
++    @AppStorage(LCGridKeys.columns, store: LCUtils.appGroupUserDefault)
++    private var columns = 4
++    @AppStorage(LCGridKeys.showNames, store: LCUtils.appGroupUserDefault)
++    private var showNames = true
++    @AppStorage(LCGridKeys.compactTop, store: LCUtils.appGroupUserDefault)
++    private var compactTop = false
++    @AppStorage(LCGridKeys.useBackground, store: LCUtils.appGroupUserDefault)
++    private var useBackground = false
++    @AppStorage("darkModeIcon", store: LCUtils.appGroupUserDefault)
++    private var darkModeIcon = false
++
++    @State private var settingsPresented = false
++    @State private var pickerPresented = false
++    @State private var pickedImage: UIImage?
++    @State private var backgroundImage: UIImage?
++
++    /// Mirrors the native navigation search field into the grid (LCGridLayout v24).
++    let query: String
++    let onLaunch: (LCAppModel) -> Void
++    let onToggleVisibility: (LCAppModel) -> Void
++    let onUnlock: () -> Void
++    let onRestoreNative: () -> Void
++
++    private var gridColumns: [GridItem] {
++        let count = min(6, max(3, columns))
++        return Array(repeating: GridItem(.flexible(), spacing: 4), count: count)
++    }
++
++    private func matching(_ apps: [LCAppModel]) -> [LCAppModel] {
++        guard !query.isEmpty else { return apps }
++        return apps.filter { app in
++            app.displayName.localizedCaseInsensitiveContains(query) ||
++                app.bundleIdentifier.localizedCaseInsensitiveContains(query)
++        }
++    }
++
++    private var visibleApps: [LCAppModel] { matching(sortManager.sortedApps) }
++
++    private var hiddenApps: [LCAppModel] {
++        guard sharedModel.isHiddenAppUnlocked else { return [] }
++        return matching(sortManager.sortedHiddenApps)
++    }
++
++    private var appCount: Int {
++        sharedModel.isHiddenAppUnlocked ? visibleApps.count + hiddenApps.count : visibleApps.count
++    }
++
++    var body: some View {
++        ZStack {
++            if useBackground, let backgroundImage {
++                Image(uiImage: backgroundImage)
++                    .resizable()
++                    .scaledToFill()
++                    .ignoresSafeArea()
++                    .overlay(Color.black.opacity(0.35))
++                    .allowsHitTesting(false)
++            }
++
++            ScrollView {
++                VStack(alignment: .leading, spacing: compactTop ? 4 : 12) {
++                    HStack {
++                        Button {
++                            onRestoreNative()
++                        } label: {
++                            Label("lc.grid.restoreNative".loc, systemImage: "arrow.uturn.backward")
++                                .font(.subheadline)
++                        }
++                        Spacer()
++                        Button {
++                            settingsPresented = true
++                        } label: {
++                            Label("lc.grid.settings".loc, systemImage: "slider.horizontal.3")
++                                .font(.subheadline)
++                        }
++                    }
++                    .padding(.horizontal)
++
++                    if visibleApps.isEmpty && hiddenApps.isEmpty {
++                        Text("lc.grid.empty".loc)
++                            .foregroundStyle(.secondary)
++                            .frame(maxWidth: .infinity, alignment: .center)
++                            .padding(.top, 40)
++                    }
++
++                    LazyVGrid(columns: gridColumns, spacing: compactTop ? 10 : 18) {
++                        ForEach(visibleApps, id: \.self) { app in
++                            appCell(app)
++                        }
++                        ForEach(hiddenApps, id: \.self) { app in
++                            appCell(app)
++                        }
++                    }
++                    .padding(.horizontal, 8)
++
++                    Text("lc.grid.appCount %lld".localizeWithFormat(appCount))
++                        .font(.subheadline)
++                        .foregroundStyle(.secondary)
++                        .frame(maxWidth: .infinity, alignment: .center)
++                        .padding(.vertical)
++                        .contentShape(Rectangle())
++                        .onTapGesture(count: 3) { onUnlock() }
++                }
++            }
++        }
++        .onAppear { backgroundImage = LCGridBackgroundStore.load() }
++        .onChange(of: useBackground) { enabled in
++            backgroundImage = enabled ? LCGridBackgroundStore.load() : nil
++        }
++        .sheet(isPresented: $settingsPresented) {
++            gridSettings
++        }
++        .sheet(isPresented: $pickerPresented) {
++            LCGridImagePicker(selectedImage: $pickedImage)
++        }
++        .onChange(of: pickedImage) { image in
++            guard let image else { return }
++            LCGridBackgroundStore.save(image)
++            backgroundImage = image
++            useBackground = true
++            pickedImage = nil
++        }
++    }
++
++    @ViewBuilder
++    private func appCell(_ app: LCAppModel) -> some View {
++        VStack(spacing: 6) {
++            ZStack(alignment: .topTrailing) {
++                Image(uiImage: app.appInfo.iconIsDarkIcon(darkModeIcon))
++                    .resizable()
++                    .scaledToFit()
++                    .frame(width: 60, height: 60)
++                    .cornerRadius(13)
++                if app.uiIsHidden || app.uiIsLocked {
++                    Image(systemName: "lock.fill")
++                        .font(.caption2)
++                        .foregroundStyle(.white)
++                        .padding(3)
++                        .background(Color.black.opacity(0.62))
++                        .clipShape(Circle())
++                        .offset(x: 4, y: -4)
++                }
++            }
++            if showNames {
++                Text(app.displayName)
++                    .font(.caption)
++                    .lineLimit(1)
++                    .truncationMode(.tail)
++                    .foregroundStyle(useBackground ? Color.white : Color.primary)
++            }
++        }
++        .frame(maxWidth: .infinity)
++        .padding(.vertical, 6)
++        .contentShape(Rectangle())
++        .onTapGesture { onLaunch(app) }
++        .contextMenu {
++            Button {
++                onLaunch(app)
++            } label: {
++                Label("lc.grid.open".loc, systemImage: "play.fill")
++            }
++            Divider()
++            Button {
++                onToggleVisibility(app)
++            } label: {
++                Label(
++                    app.uiIsHidden ? "lc.grid.unhide".loc : "lc.grid.hide".loc,
++                    systemImage: app.uiIsHidden ? "eye" : "eye.slash"
++                )
++            }
++        }
++        .onDrag {
++            NSItemProvider(object: (sortManager.getUniqueIdentifier(for: app) ?? "") as NSString)
++        }
++        .onDrop(of: [.text], delegate: LCGridDropDelegate(target: app, sortManager: sortManager))
++        .help(app.displayName)
++    }
++
++    private var gridSettings: some View {
++        NavigationView {
++            Form {
++                Section {
++                    Picker("lc.grid.columns".loc, selection: $columns) {
++                        Text("4").tag(4)
++                        Text("5").tag(5)
++                    }
++                    Toggle("lc.grid.showNames".loc, isOn: $showNames)
++                    Toggle("lc.grid.compactTop".loc, isOn: $compactTop)
++                }
++                Section {
++                    Toggle("lc.grid.useBackground".loc, isOn: $useBackground)
++                    Button("lc.grid.chooseBackground".loc) { pickerPresented = true }
++                    Button(role: .destructive) {
++                        LCGridBackgroundStore.remove()
++                        backgroundImage = nil
++                        useBackground = false
++                    } label: {
++                        Text("lc.grid.removeBackground".loc)
++                    }
++                }
++                Section {
++                    Button {
++                        settingsPresented = false
++                        onRestoreNative()
++                    } label: {
++                        Label("lc.grid.restoreNative".loc, systemImage: "list.bullet")
++                    }
++                }
++            }
++            .navigationTitle("lc.grid.settings".loc)
++            .toolbar {
++                ToolbarItem(placement: .topBarTrailing) {
++                    Button("lc.common.done".loc) { settingsPresented = false }
++                }
++            }
++        }
++        .navigationViewStyle(StackNavigationViewStyle())
++    }
++}
+diff --git a/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift b/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
+index 231835d..ee691c8 100644
+--- a/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
++++ b/LiveContainerSwiftUI/Views/AppList/LCAppListView.swift
+@@ -80,6 +80,8 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
+     
+     @AppStorage("LCMultitaskMode", store: LCUtils.appGroupUserDefault) var multitaskMode: MultitaskMode = .virtualWindow
+     @AppStorage("darkModeIcon", store: LCUtils.appGroupUserDefault) private var darkModeIcon = false
++    // LCGridLayout integration: native grid mode instead of the standalone dylib overlay.
++    @AppStorage(LCGridKeys.useGridView, store: LCUtils.appGroupUserDefault) private var useGridView = false
+     
+     @State private var isViewAppeared = false
+     
+@@ -130,7 +132,29 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
+                         EmptyView()
+                 })
+                 .hidden()
+-                
++
++                // LCGridLayout integration: native grid mode. The standalone
++                // tweak used to overlay the host page; this is now a first-class
++                // view driven by the same search/sort/visibility models.
++                if useGridView {
++                    LCGridView(
++                        query: searchContext.debouncedQuery,
++                        onLaunch: { app in
++                            Task { await launch(app: app) }
++                        },
++                        onToggleVisibility: { app in
++                            changeAppVisibility(app: app)
++                        },
++                        onUnlock: {
++                            Task { await authenticateUser() }
++                        },
++                        onRestoreNative: {
++                            useGridView = false
++                        }
++                    )
++                    .environmentObject(sharedModel)
++                    .environmentObject(sharedAppSortManager)
++                } else {
+                 LazyVStack {
+                     ForEach(filteredApps, id: \.self) { app in
+                         LCAppBanner(appModel: app, delegate: self)
+@@ -201,6 +225,7 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
+                 if sharedModel.multiLCStatus == 2 {
+                     Text("lc.appList.manageInPrimaryTip".loc).foregroundStyle(.gray).padding()
+                 }
++                } // end of native list branch (non-grid)
+ 
+             }
+             .navigationBarProgressBar(show:$installprogressVisible, progress: $installProgressPercentage)
+@@ -257,6 +282,15 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
+                     })
+                 }
+                 
++                ToolbarItem(placement: .topBarTrailing) {
++                    Button {
++                        useGridView.toggle()
++                    } label: {
++                        Label("lc.grid.toggle".loc, systemImage: useGridView ? "list.bullet" : "square.grid.3x3.fill")
++                    }
++                    .help(useGridView ? "lc.grid.restoreNative".loc : "lc.grid.useGrid".loc)
++                }
++
+                 ToolbarItem(placement: .topBarTrailing) {
+                     Menu {
+                         Picker("Sort by", selection: $sharedAppSortManager.appSortType) {
+@@ -982,6 +1016,18 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
+         }
+     }
+     
++    /// Launch path used by the integrated grid, equivalent to tapping a native
++    /// app banner. Container selection, JIT and lock authentication are still
++    /// handled by LCAppModel / LiveContainer itself.
++    func launch(app: LCAppModel) async {
++        do {
++            try await app.runApp()
++        } catch {
++            errorInfo = error.localizedDescription
++            errorShow = true
++        }
++    }
++
+     func launchAppWithBundleId(bundleId : String, container : String?, urlStr: String? = nil, forceJIT: Bool? = nil) async {
+         if bundleId == "" {
+             return
+diff --git a/Resources/Localizable.xcstrings b/Resources/Localizable.xcstrings
+index 6b4f98a..9c89a91 100644
+--- a/Resources/Localizable.xcstrings
++++ b/Resources/Localizable.xcstrings
+@@ -1,6 +1,126 @@
+ {
+   "sourceLanguage" : "en",
+   "strings" : {
++    "lc.grid.toggle" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "View Mode" } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "视图切换" } },
++        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "檢視切換" } }
++      }
++    },
++    "lc.grid.useGrid" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Use icon grid" } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "使用图标网格" } },
++        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "使用圖示網格" } }
++      }
++    },
++    "lc.grid.restoreNative" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Restore Native List" } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "恢复原生列表" } },
++        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "恢復原生列表" } }
++      }
++    },
++    "lc.grid.settings" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Grid Settings" } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "网格设置" } },
++        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "網格設定" } }
++      }
++    },
++    "lc.grid.empty" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "No apps to show. Hidden apps and full management are available in the native list." } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "没有可显示的应用，隐藏应用和完整管理请打开原生列表" } },
++        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "沒有可顯示的應用，隱藏應用和完整管理請開啟原生列表" } }
++      }
++    },
++    "lc.grid.appCount %lld" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "%lld apps" } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "共 %lld 个 App" } },
++        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "共 %lld 個 App" } }
++      }
++    },
++    "lc.grid.open" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Open" } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "打开" } },
++        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "開啟" } }
++      }
++    },
++    "lc.grid.hide" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Hide" } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "隐藏" } },
++        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "隱藏" } }
++      }
++    },
++    "lc.grid.unhide" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Unhide" } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "取消隐藏" } },
++        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "取消隱藏" } }
++      }
++    },
++    "lc.grid.columns" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Columns" } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "列数" } },
++        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "欄數" } }
++      }
++    },
++    "lc.grid.showNames" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Show App Names" } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "显示应用名称" } },
++        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "顯示應用名稱" } }
++      }
++    },
++    "lc.grid.compactTop" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Compact Top Spacing" } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "紧凑顶部间距" } },
++        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "緊湊頂部間距" } }
++      }
++    },
++    "lc.grid.useBackground" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Custom Background" } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "自定义背景" } },
++        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "自訂背景" } }
++      }
++    },
++    "lc.grid.chooseBackground" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Choose Background Image" } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "选择背景图片" } },
++        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "選擇背景圖片" } }
++      }
++    },
++    "lc.grid.removeBackground" : {
++      "extractionState" : "manual",
++      "localizations" : {
++        "en" : { "stringUnit" : { "state" : "translated", "value" : "Remove Background" } },
++        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "移除背景" } },
++        "zh-Hant" : { "stringUnit" : { "state" : "translated", "value" : "移除背景" } }
++      }
++    },
+     "lc.appBanner.addToHomeScreen" : {
+       "extractionState" : "manual",
+       "localizations" : {
+diff --git a/ScriptingLCSS/README.md b/ScriptingLCSS/README.md
+new file mode 100644
+index 0000000..9b69c05
+--- /dev/null
++++ b/ScriptingLCSS/README.md
+@@ -0,0 +1,69 @@
++# LiveContainer+SideStore → Scripting (integrated build)
++
++> **Integration note (LiveContainer repo):** the original `LCWidgetProbe` guest-app
++> dylib has been ported into the host as
++> `LiveContainerSwiftUI/Utilities/LCWidgetExport.swift`. It runs on host launch,
++> on returning to the foreground, and after every successful SideStore refresh.
++> Output is unchanged: `Documents/LCWidgetExport/widget_data.json` and
++> `probe.json`. No extra dylib, tweak signing, developer toggle or guest launch
++> is required. The steps below describe the Scriptable side only.
++
++This is an **experimental Scripting project** for reading that export from a
++Scripting widget, without modifying the official LC+SS IPA.
++
++## Track A: one-tap app refresh
++
++Scripting's TestFlight documentation for **3.2.2+ on iOS 27** adds \`<Button shortcutIndex={0} />\` widgets.
++
++1. Create a Shortcut on your iPhone, e.g. **Refresh LC+SS**, containing the official **LiveContainer → Refresh All Apps** action. If required, connect **LocalDevVPN** before the refresh and disconnect it when done.
++2. **Test this Shortcut directly first**. LC+SS can need a valid Apple login, VPN, LiveProcess extension and occasionally the built-in SideStore open in foreground. Some Nightly builds have known cold-start issues.
++3. Install a Scripting TestFlight version with \`shortcutIndex\` support. Create a Scripting project and copy \`widget.tsx\`.
++4. Put it on the Home Screen. Long-press **Edit Widget → Shortcuts → Add New Item** and assign your Shortcut as the **first** action.
++5. Tap **刷新签名**. It invokes the shortcut; it does not directly call private SideStore methods.
++
++**Older Scripting builds:** a whole-widget action with **When Interacting → Open URL** to \`shortcuts://run-shortcut?name=Refresh%20LC%2BSS\` may work, but this is less ergonomic and must be tested. The exact Shortcut name must match. No per-button \`shortcutIndex\` on unsupported versions.
++
++## Track B: accurate widget snapshot
++
++The official SideStore keeps:
++- Original app data in \`SideStore App Group / Database / SideStore.sqlite\` (\`InstalledApp\` records).
++- A widget snapshot at \`SideStore App Group / widget_data.json\`.
++- The SideStore widget snapshot may be stale: the dates are **not** necessarily live reads of the current embedded mobileprovision.
++
++The integrated `LCWidgetExport` builds a SideStore-schema-compatible snapshot
++from the read-only `InstalledApp` Core Data row and writes it into
++**LiveContainer host Documents/LCWidgetExport/widget_data.json**. In the
++original fork this was a guest-app dylib that only ran when a guest launched;
++in this build it runs on host launch, foreground, and after Refresh All Apps.
++
++Scripting app sandboxes have different permissions. Its widget code reads ONLY its own \`FileManager.appGroupDocumentsDirectory\`, not LC's private folders.
++
++Setup after the integrated export output exists:
++1. In the iOS **Files** app, check **On My iPhone → LiveContainer → LCWidgetExport**. The official LC main \`Info.plist\` has both \`UIFileSharingEnabled\` and \`LSSupportsOpeningDocumentsInPlace\` enabled, but whether Files exposes this installed build must be verified.
++2. In the **Scripting main app**, run \`index.tsx\`; in the folder picker choose \`LCWidgetExport\`. This saves the directory's user-authorized bookmark as \`LCWidgetExport\`.
++3. In iOS Shortcuts, select **Scripting → Run Script** and choose this project's \`intent.tsx\` script. This should load the LC export via the bookmark and copy it to **Scripting's own App Group**.
++4. The Scripting widget (\`widget.tsx\`) now reads the snapshot and shows the **single** actual \`com.kdt.livecontainer\` entry.
++5. For testing, run **Refresh All Apps** once (the integrated host export runs automatically when it finishes), then run \`intent.tsx\`.
++
++The Scripting script and Apple Shortcuts calls **have not been tested on your phone yet**. In particular, background \`Run Script\` may be unable to resolve a security-scoped bookmark; if so, test **Run Script in App** or manual foreground sync.
++
++## Important caveats
++
++- A Scripting widget does not acquire LC's App Group entitlements through a bookmark.
++- Do not promise a real-time snapshot until timestamp, original profile dates, and refresh event have been compared.
++- The Shortcut refresh and JSON reading tracks are decoupled. A successful refresh does not guarantee the dylib has run.
++- \`Widget.reloadAll()\` refreshes Scripting's **visual widget**, not SideStore's **app signing**.
++- The Date fields in an **original** SideStore \`JSONEncoder\` snapshot are encoded relative to 2001-01-01. \`widget.tsx\` converts them to displayed calendar days.
++- No Apple ID tokens, authentication information, certificate contents, or passwords are read.
++
++## Upstream references
++- https://scriptingapp.github.io/TestFlight/zh/guide/Changelog/3.2.2/Breaking%20Change%3A%20Widget%20Shortcut%20Lists
++- https://scriptingapp.github.io/zh/guide/Device%20Capabilities/DocumentPicker
++- https://scriptingapp.github.io/guide/Utilities/FileManager
++- https://scriptingapp.github.io/guide/Intent/Quick%20Start
++- https://livecontainer.github.io/docs/installation/lc_sidestore
++- https://github.com/SideStore/SideStore/blob/develop/SideStore/Widget/WidgetData/WidgetDataManager.swift
++- https://github.com/LiveContainer/LiveContainer/blob/main/SideStoreSupport/SideStore.swift
++
++## Implementation status
++These scripts are source-level prototypes, not yet compiled or tested inside Scripting on the device. The first-run import uses the official documented `DocumentPicker.pickDirectory()`. Persisted bookmarks must be independently configured in the Scripting UI if supported. `shortcutIndex` requires a compatible TestFlight build. The component names/props and widget code still require device-side testing.
+diff --git a/ScriptingLCSS/index.tsx b/ScriptingLCSS/index.tsx
+new file mode 100644
+index 0000000..174f552
+--- /dev/null
++++ b/ScriptingLCSS/index.tsx
+@@ -0,0 +1,26 @@
++// First-run manual import from Files into Scripting's App Group.
++// The documented DocumentPicker API is pickDirectory(), not pickDirectoryBookmark().
++// This script does not establish a persistent bookmark automatically.
++import { DocumentPicker, FileManager, Widget } from "scripting"
++
++async function setup() {
++  const folder = await DocumentPicker.pickDirectory()
++  if (!folder) {
++    console.log("Folder selection cancelled")
++    return
++  }
++  const source = folder + "/widget_data.json"
++  const raw = await FileManager.readAsString(source)
++  const parsed = JSON.parse(raw)
++  if (!Array.isArray(parsed.activeApps) || !Array.isArray(parsed.allApps)) {
++    throw new Error("Selected folder does not contain an official SideStore widget snapshot")
++  }
++  const output = FileManager.appGroupDocumentsDirectory + "/LCWidgetData"
++  await FileManager.createDirectory(output, true)
++  await FileManager.writeAsString(output + "/widget_data.json", raw)
++  DocumentPicker.stopAcessingSecurityScopedResources()
++  console.log("Original widget snapshot imported into Scripting App Group")
++  await Widget.reloadAll()
++}
++
++setup().catch(error => console.error("LCWidgetImport error:", error))
+diff --git a/ScriptingLCSS/intent.tsx b/ScriptingLCSS/intent.tsx
+new file mode 100644
+index 0000000..05e33a5
+--- /dev/null
++++ b/ScriptingLCSS/intent.tsx
+@@ -0,0 +1,33 @@
++// Optional sync step called from Shortcuts > Scripting > Run Script.
++// It copies the integrated host export into Scripting's OWN widget-readable App Group.
++// This does not refresh signing, nor does it run/trigger the LC Guest App dylib.
++import { FileManager, Intent, Script, Widget } from "scripting"
++
++async function syncSnapshot() {
++  const folder = FileManager.bookmarkedPath("LCWidgetExport")
++  if (!folder) {
++    Script.exit(Intent.text("No LCWidgetExport bookmark. Run the project's index.tsx inside Scripting first."))
++    return
++  }
++
++  const sourcePath = folder + "/widget_data.json"
++  const raw = await FileManager.readAsString(sourcePath)
++  const parsed = JSON.parse(raw)
++
++  if (!parsed || !Array.isArray(parsed.activeApps) || !Array.isArray(parsed.allApps) ||
++      parsed.lastUpdated === undefined) {
++    throw new Error("The source is not a SideStore widget snapshot.")
++  }
++
++  // Preserve the original JSON bytes/text, no dates or fields are rewritten.
++  const targetDir = FileManager.appGroupDocumentsDirectory + "/LCWidgetData"
++  await FileManager.createDirectory(targetDir, true)
++  await FileManager.writeAsString(targetDir + "/widget_data.json", raw)
++  await Widget.reloadAll()
++  Script.exit(Intent.text("Widget data synced from LCWidgetExport."))
++}
++
++syncSnapshot().catch(error => {
++  console.error("LCSS sync failed:", error)
++  Script.exit(Intent.text("Snapshot sync failed: " + String(error)))
++})
+diff --git a/ScriptingLCSS/widget.tsx b/ScriptingLCSS/widget.tsx
+new file mode 100644
+index 0000000..61eeca0
+--- /dev/null
++++ b/ScriptingLCSS/widget.tsx
+@@ -0,0 +1,71 @@
++// Scripting widget: display the SideStore snapshot and run an iOS 27+ configured Shortcut.
++// Refresh button and data sync are independent.
++// Requires Scripting build that supports shortcutIndex (3.2.2+ TestFlight docs).
++import { Button, FileManager, HStack, Text, VStack, Widget } from "scripting"
++
++type AppItem = {
++  name: string
++  bundleIdentifier: string
++  refreshedDate: number | string
++  expirationDate: number | string
++}
++
++type Snapshot = {
++  activeApps: AppItem[]
++  allApps: AppItem[]
++  lastUpdated: number | string
++}
++
++// Scripting widgets can read their own App Group, not another app's private App Group.
++const cachedPath = FileManager.appGroupDocumentsDirectory + "/LCWidgetData/widget_data.json"
++
++function parseJSONEncoderDate(value: number | string | undefined): Date | null {
++  if (typeof value === "number" && Number.isFinite(value)) {
++    // SideStore uses Swift JSONEncoder default: seconds since 2001-01-01T00:00:00Z.
++    return new Date(Date.UTC(2001, 0, 1) + value * 1000)
++  }
++  if (typeof value === "string") {
++    const result = new Date(value)
++    return Number.isFinite(result.getTime()) ? result : null
++  }
++  return null
++}
++
++function calendarDaysUntil(date: Date): number {
++  const today = new Date()
++  return Math.round((
++    Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) -
++    Date.UTC(today.getFullYear(), today.getMonth(), today.getDate())
++  ) / 86400000)
++}
++
++let snapshot: Snapshot | null = null
++try {
++  const raw = FileManager.readAsStringSync(cachedPath)
++  const parsed = JSON.parse(raw)
++  if (Array.isArray(parsed.activeApps) && Array.isArray(parsed.allApps)) {
++    snapshot = parsed as Snapshot
++  }
++} catch (error) {
++  console.log("LCSS widget: no Scripting-side snapshot yet", error)
++}
++
++// Only LiveContainer is expected. Never invent LC2/LC3 records.
++const app = snapshot?.activeApps.find(a => a.bundleIdentifier === "com.kdt.livecontainer") ??
++  snapshot?.allApps.find(a => a.bundleIdentifier === "com.kdt.livecontainer")
++const expiration = parseJSONEncoderDate(app?.expirationDate)
++const updatedAt = parseJSONEncoderDate(snapshot?.lastUpdated)
++const daysRemaining = expiration ? calendarDaysUntil(expiration) : null
++const isStale = !updatedAt || Date.now() - updatedAt.getTime() > 24 * 3600 * 1000
++
++Widget.present(
++  <VStack spacing={10}>
++    <Text>LiveContainer</Text>
++    <HStack spacing={8}>
++      <Text>{daysRemaining == null ? "暂无签名数据" : daysRemaining < 0 ? "已过期" : "剩余 " + daysRemaining + " 天"}</Text>
++    </HStack>
++    <Text>{snapshot ? (isStale ? "缓存可能已过期" : "来自 SideStore 快照") : "请先运行数据同步脚本"}</Text>
++    {/* shortcutIndex 0 is configured manually in Edit Widget > Shortcuts. */}
++    <Button title="刷新签名" systemImage="arrow.clockwise" shortcutIndex={0} />
++  </VStack>
++)
+diff --git a/SideStoreSupport/SideStore.swift b/SideStoreSupport/SideStore.swift
+index 5e157f8..3ebffbc 100644
+--- a/SideStoreSupport/SideStore.swift
++++ b/SideStoreSupport/SideStore.swift
+@@ -171,6 +171,14 @@ class RefreshHandler: NSObject, RefreshServer {
+         } else {
+             c?.resume()
+             c = nil
++            // LC-SS-widget-export integration: the host UI framework owns the
++            // read-only exporter; notify it that signing dates just changed.
++            // Notification name mirrors LCWidgetExport.exportRequested to avoid
++            // a compile-time dependency between the two frameworks.
++            NotificationCenter.default.post(
++                name: Notification.Name("LCWidgetExportRequested"),
++                object: nil
++            )
+         }
+     }
+     
