@@ -24,6 +24,11 @@ jobs:
           sudo xcode-select -s "$PICK/Contents/Developer"
           xcodebuild -version
 
+      - name: Checkout build scripts
+        uses: actions/checkout@v4
+        with:
+          path: build-scripts
+
       - name: Checkout upstream LiveContainer
         uses: actions/checkout@v4
         with:
@@ -35,7 +40,7 @@ jobs:
       - name: Apply integration patch
         working-directory: src
         run: |
-          git apply --verbose ../integration.patch
+          git apply --verbose ../build-scripts/integration.patch
           git status --short
 
       - name: Archive LiveContainer (unsigned)
