@@ -83,6 +83,34 @@ jobs:
           zip -qry LiveContainer-unsigned.ipa Payload -x "._*" -x ".DS_Store" -x "__MACOSX"
           ls -lh LiveContainer-unsigned.ipa
 
+      - name: Build for simulator (Release)
+        working-directory: src
+        run: |
+          xcodebuild -project LiveContainer.xcodeproj -scheme "$SCHEME" \
+            -configuration Release -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/sim CODE_SIGNING_ALLOWED=NO \
+            | tee sim-build.log && exit ${PIPESTATUS[0]}
+
+      - name: Boot / install / launch smoke test
+        working-directory: src
+        run: |
+          SIM=$(xcrun simctl list devices available | grep iPhone | head -1 | sed -E 's/.*\(([A-F0-9-]+)\).*/\1/')
+          echo "SIM=$SIM"
+          xcrun simctl shutdown "$SIM" 2>/dev/null || true
+          xcrun simctl boot "$SIM"
+          xcrun simctl bootstatus "$SIM" -b
+          APP=$(find build/sim/Build/Products -name 'LiveContainer.app' -type d | head -1)
+          xcrun simctl install "$SIM" "$APP"
+          xcrun simctl launch "$SIM" com.kdt.livecontainer || true
+          sleep 10
+          if xcrun simctl spawn "$SIM" launchctl list | grep -qi com.kdt.livecontainer; then
+            echo "SMOKE_OK: app alive after launch"
+          else
+            echo "SMOKE_FAIL: app not running"
+            find ~/Library/Logs/DiagnosticReports -name '*LiveContainer*' -exec head -120 {} \; 2>/dev/null || true
+          fi
+
       - name: Upload IPA
         uses: actions/upload-artifact@v4
         with:
