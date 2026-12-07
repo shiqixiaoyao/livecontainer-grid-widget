@@ -16,10 +16,12 @@ jobs:
         run: |
           ls -d /Applications/Xcode*.app 2>/dev/null || true
           PICK=""
-          for v in 16.4 16.3 16.2 16.1 16.0; do
+          # Upstream HEAD (2026-12-05) uses iOS 26 APIs such as .glassEffect,
+          # so Xcode 26+ SDK is required. Prefer 26.3, then 26.2 / 26.1.
+          for v in 26.3 26.2 26.1 26.0; do
             [ -d "/Applications/Xcode_$v.app" ] && { PICK="/Applications/Xcode_$v.app"; break; }
           done
-          [ -z "$PICK" ] && PICK="$(ls -d /Applications/Xcode*.app 2>/dev/null | grep -v 'Xcode_26' | head -1)"
+          [ -z "$PICK" ] && PICK="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | head -1)"
           [ -z "$PICK" ] && PICK="$(ls -d /Applications/Xcode*.app | head -1)"
           sudo xcode-select -s "$PICK/Contents/Developer"
           xcodebuild -version
